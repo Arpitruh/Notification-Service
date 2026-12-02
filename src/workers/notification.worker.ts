@@ -22,6 +22,28 @@ type Payload = {
 const terminal = ['sent', 'dead_letter', 'expired', 'cancelled', 'suppressed', 'unknown'];
 const emailProvider = new EmailProvider();
 const smsProvider = new SmsProvider();
+// Never write recipient, rendered content, raw provider response, or tokens to logs.
+function logDeliveryFailure(id: string, provider: string, code: string | null, context: string) {
+  const safeId = /^[a-zA-Z0-9_-]{1,100}$/.test(id) ? id : 'unknown';
+  const safeProvider = ['gmail', 'resend', 'smtp', 'sms', 'push'].includes(provider) ? provider : 'unknown';
+  const safeCode = code && /^(?:GMAIL_(?:OAUTH|HTTP)_\d{3}|EMAIL_HTTP_\d{3}|SMTP_\d{3}|EMAIL_CONFIG|GMAIL_OAUTH_RESPONSE|GMAIL_MIME|GMAIL_RESPONSE|GMAIL_NETWORK|EMAIL_PROVIDER_RESPONSE|EMAIL_PROVIDER_NETWORK|SMTP_AUTH|SMTP_UNKNOWN_ERROR|SMTP_UNEXPECTED_RESPONSE|ECONNECTION|ETIMEDOUT|ESOCKET|ECONNRESET|EDNS|ETLS|EPROTOCOL|EENVELOPE|EMESSAGE|PERMANENT_ERROR|PROVIDER_FAILURE)$/.test(code) ? code : 'UNCLASSIFIED';
+  console.warn('[notification-worker] delivery failure', context, safeId, safeProvider, safeCode);
+}
+
+// Summarize recent persisted failures on restart to help operators diagnose
+// failures that occurred before a deploy without retrying or exposing messages.
+export async function logRecentDeliveryFailures() {
+  const attempts = await prisma.notificationAttempt.findMany({
+    where: { finished_at: { gte: new Date(Date.now() - 45 * 60_000) }, outcome: { in: ['permanent_failure', 'transient_failure', 'unknown'] } },
+    select: { notification_id: true, provider: true, error_code: true },
+    orderBy: { finished_at: 'desc' },
+    take: 25,
+  });
+  for (const attempt of attempts) {
+    logDeliveryFailure(attempt.notification_id, attempt.provider, attempt.error_code, 'recent');
+  }
+}
+
 
 /** One execution gets a unique fence, even if BullMQ re-delivers the same job ID. */
 async function finish(id: string, fence: string, status: 'sent'|'retry_scheduled'|'dead_letter'|'expired'|'suppressed'|'unknown',
@@ -156,6 +178,7 @@ async function processJob(job: Job<Payload>): Promise<void> {
         error_log: { code: errorCode, message: errorText } },
     });
   });
+  logDeliveryFailure(id, attempt.provider, errorCode, nextStatus);
   if (nextStatus === 'unknown') {
     notificationsProcessed.inc({ channel, outcome: 'unknown' });
     return;

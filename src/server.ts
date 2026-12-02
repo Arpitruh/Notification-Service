@@ -4,7 +4,7 @@ import cors from 'cors';
 import helmet from 'helmet';
 import { ENV } from './config/env.js';
 import { notificationRoutes } from './api/routes/notification.routes.js';
-import { startNotificationWorker, reapExpiredDeliveryClaims } from './workers/notification.worker.js';
+import { startNotificationWorker, reapExpiredDeliveryClaims, logRecentDeliveryFailures } from './workers/notification.worker.js';
 import { startOutboxRelay } from './services/outbox-relay.js';
 import { prisma } from './db/prisma.js';
 import { registry } from './metrics.js';
@@ -93,6 +93,7 @@ reaper.unref();
 
 const server = app.listen(ENV.PORT, () => {
   console.log(`🚀 Notification Microservice running on port ${ENV.PORT}`);
+  void logRecentDeliveryFailures().catch(() => console.warn('[notification-worker] recent failure summary unavailable'));
 });
 
 const gracefulShutdown = async (signal: string) => {
