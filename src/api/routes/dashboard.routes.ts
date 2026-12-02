@@ -6,6 +6,8 @@ import { z } from 'zod';
 import { prisma } from '../../db/prisma.js';
 import { requireDashboardIdentity, isPlatformAdmin, type DashboardIdentity } from '../middleware/dashboard-auth.js';
 
+import { AUTH_LOGIN_TIMEOUT_MS, ensureAuthReady } from '../../services/auth-readiness.js';
+
 export const dashboardRoutes = Router();
 
 /** Backend-only identity assertion for proxied login attempts.
@@ -24,12 +26,19 @@ dashboardRoutes.post('/login', rateLimit({ windowMs: 60_000, limit: 5 }), async 
   if (!credentials.success) { res.status(400).json({ error: 'Invalid credentials format' }); return; }
   if (!process.env.AUTH_SERVICE_URL || !process.env.AUTH_SERVICE_KEY) { res.status(503).json({ error: 'Dashboard authentication connection not configured' }); return; }
   try {
+    // Auth Service can take tens of seconds to start when idle. Never retry
+    // credential submissions: wake the backend with a bounded read-only probe.
+    if (!await ensureAuthReady(process.env.AUTH_SERVICE_URL)) {
+      console.warn('[dashboard] Auth Service readiness timed out');
+      res.status(503).json({ error: 'Auth Service is temporarily unavailable or still starting. Please try again in a moment.' });
+      return;
+    }
     const response = await fetch(`${process.env.AUTH_SERVICE_URL.replace(/\/$/, '')}/api/v1/auth/login`, {
       // The Auth Service validates this backend credential before using the
       // forwarded client IP for its per-IP login limiter. Browser-supplied
       // proxy headers are never forwarded as authentication claims.
       method: 'POST', headers: trustedLoginHeaders(req.ip || '127.0.0.1', process.env.AUTH_SERVICE_KEY!),
-      body: JSON.stringify(credentials.data), signal: AbortSignal.timeout(8000),
+      body: JSON.stringify(credentials.data), redirect: 'error', signal: AbortSignal.timeout(AUTH_LOGIN_TIMEOUT_MS),
     });
     if (!response.ok) {
       // Do not misreport upstream rate limits/outages as wrong passwords.
@@ -54,7 +63,10 @@ dashboardRoutes.post('/login', rateLimit({ windowMs: 60_000, limit: 5 }), async 
     }
     res.set('Cache-Control', 'no-store');
     res.json({ accessToken: data.accessToken });
-  } catch { res.status(503).json({ error: 'Authentication unavailable' }); }
+  } catch {
+    console.warn('[dashboard] Auth Service login request failed or timed out');
+    res.status(503).json({ error: 'Auth Service is temporarily unavailable. Please try again shortly.' });
+  }
 });
 dashboardRoutes.use(requireDashboardIdentity);
 
